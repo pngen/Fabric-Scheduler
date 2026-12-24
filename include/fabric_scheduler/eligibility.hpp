@@ -8,6 +8,7 @@
 #include "fabric_scheduler/policy.hpp"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace fabric {
 
@@ -57,6 +58,12 @@ struct EligibilityResult {
 
     bool eligible() const noexcept { return status == EligibilityStatus::ELIGIBLE; }
 };
+
+// The devices a plan takes from a candidate: current devices of the required
+// class and capability generation, as many as the demand wants (its target, or
+// its minimum when no target is stated), one per node first. With
+// avoidColocation no node is used twice. A demand without accelerators takes none.
+std::vector<DeviceBinding> select_bindings(const DemandProfile& demand, const Candidate& candidate);
 
 class HardFilter {
 public:

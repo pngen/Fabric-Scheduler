@@ -28,10 +28,10 @@ Candidate mk(CandidateId id, std::uint32_t numa, ByteCount vram, double commCost
     c.capacity.vramAvailable = vram; c.capacity.hostMemoryAvailable = 16_GiB;
     c.capacity.pinnedMemoryAvailable = 1_GiB; c.capacity.cpuAvailable = CoreCount(16);
     c.capacity.storageAvailable = 64_GiB; c.capacity.contiguousMemory = true;
-    c.capacity.provenance = Provenance::Measured;
+    c.capacity.provenance = Provenance::Synthetic;
     c.health.generation = HealthGeneration(1); c.health.ready = true; c.health.healthScore = 1.0;
     c.health.provenance = Provenance::Reported;
-    c.congestion.generation = CongestionGeneration(1); c.congestion.provenance = Provenance::Measured;
+    c.congestion.generation = CongestionGeneration(1); c.congestion.provenance = Provenance::Synthetic;
     c.locality.topologyGeneration = TopologyGeneration(1); c.locality.numaDistance = numa;
     c.locality.provenance = Provenance::Reported;
     c.communication.planGeneration = CommunicationPlanGeneration(1);
@@ -64,15 +64,17 @@ double measure_loopback_frame_rt() {
     const std::uint16_t port = listener.listen(0);
     std::thread server([&] {
         auto c = listener.accept();
-        if (c) { auto m = c->recv_frame(); (void)m; }
+        if (c) { auto m = c->recv_frame(); c->send_frame(m.first, m.second); }
     });
     auto client = TcpChannel::connect("127.0.0.1", port);
-    if (!client) { server.join(); return -1.0; }
+    if (!client) { listener.close(); server.join(); return -1.0; }
     std::vector<std::byte> payload(1024, std::byte(7));
     const auto t0 = steady_clock::now();
     client->send_frame(MessageType::HELLO, payload);
-    server.join();
+    const bool echoed = client->recv_frame().second == payload;
     const auto t1 = steady_clock::now();
+    server.join();
+    if (!echoed) return -1.0;
     return std::chrono::duration<double, std::micro>(t1 - t0).count();
 }
 }  // namespace
@@ -94,7 +96,12 @@ int main() {
     // 2) Real loopback TCP communication-cost measurement.
     const double loopbackUs = measure_loopback_frame_rt();
     std::printf("LOOPBACK TCP framed round-trip: %.1f us\n", loopbackUs);
-    const double normalizedComm = loopbackUs > 0 ? (loopbackUs / 1000000.0) : 0.0;
+    if (loopbackUs <= 0 || stateBytes != static_cast<std::ifstream::pos_type>(kBytes)) {
+        std::printf("host evidence example FAIL: no host evidence\n");
+        std::remove(path.c_str());
+        return 1;
+    }
+    const double normalizedComm = loopbackUs / 1000000.0;
 
     // 3) Ranked placement: candidate A (local state, neighbour path) vs candidate B
     //    (state must move, remote path). Real communication cost feeds the ranking.

@@ -1,5 +1,6 @@
 #include "fabric_cuda.h"
 #include <cuda_runtime.h>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -24,7 +25,7 @@ int fs_cuda_probe(int device, FabricCudaDeviceInfo* out) {
     out->major = p.major;
     out->minor = p.minor;
     size_t freeB = 0, totalB = 0;
-    cudaMemGetInfo(&freeB, &totalB);
+    if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess) return 4;
     out->totalBytes = totalB;
     out->freeBytes = freeB;
     out->present = 1;
@@ -47,10 +48,11 @@ __global__ void fs_saxpy_kernel(const float* a, const float* b, float* out, floa
 }
 
 int fs_cuda_exec(int device, unsigned long long bytes, double* parity) {
+    if (parity) *parity = 0.0;
     cudaError_t e = cudaSetDevice(device);
     if (e != cudaSuccess) return 1;
     const std::size_t n = static_cast<std::size_t>(bytes / sizeof(float));
-    if (n == 0) return 2;
+    if (n == 0 || n > static_cast<std::size_t>(INT_MAX)) return 2;
     float* da = nullptr;
     float* db = nullptr;
     float* dout = nullptr;
@@ -74,14 +76,18 @@ int fs_cuda_exec(int device, unsigned long long bytes, double* parity) {
     }
     if (e == cudaSuccess) e = cudaMemcpy(out.data(), dout, n * sizeof(float), cudaMemcpyDeviceToHost);
 
-    double ok = 1.0;
+    double ok = 0.0;
     if (e == cudaSuccess) {
+        ok = 1.0;
         for (std::size_t i = 0; i < n; ++i) {
             const float want = 3.0f * a[i] + b[i];
             if (std::abs(out[i] - want) > 1e-3f) { ok = 0.0; break; }
         }
     }
     if (parity) *parity = ok;
-    cudaFree(da); cudaFree(db); cudaFree(dout);
+    for (float* p : {da, db, dout}) {
+        const cudaError_t freed = cudaFree(p);
+        if (e == cudaSuccess) e = freed;
+    }
     return (e == cudaSuccess) ? 0 : 6;
 }

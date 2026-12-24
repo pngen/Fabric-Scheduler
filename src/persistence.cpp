@@ -5,6 +5,7 @@
 #include <istream>
 #include <array>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace fabric {
@@ -67,6 +68,7 @@ void enc_demand(ByteWriter& w, const DemandProfile& d) {
     w.put_u32(static_cast<std::uint32_t>(d.fallbackLocalities.size()));
     for (const auto lk : d.fallbackLocalities) w.put_u8(static_cast<std::uint8_t>(lk));
     w.put_u8(static_cast<std::uint8_t>(d.provenance));
+    w.put_id(d.requiredTopologyGeneration);
 }
 
 void enc_request(ByteWriter& w, const SchedulingRequest& r) {
@@ -159,7 +161,11 @@ void enc_candidate_id(ByteWriter& w, const CandidateIdentity& c) {
 }
 
 // --- decode helpers -------------------------------------------------
-DemandProfile dec_demand(ByteReader& r) {
+// The required topology generation ends the demand record. Version 1 did not
+// have it, and neither did requests sent by clients of that time.
+enum class TopologyField { Absent, IfPresent, Present };
+
+DemandProfile dec_demand(ByteReader& r, TopologyField topology) {
     DemandProfile d;
     d.demandId = r.get_id<WorkloadDemandIdTag>();
     d.demandGeneration = r.get_id<WorkloadDemandGenerationTag>();
@@ -216,11 +222,13 @@ DemandProfile dec_demand(ByteReader& r) {
     const auto prov = r.get_u8();
     if (prov > static_cast<std::uint8_t>(Provenance::Unknown)) throw FabricError(ErrorCode::Corruption, "invalid provenance");
     d.provenance = static_cast<Provenance>(prov);
+    if (topology == TopologyField::Present || (topology == TopologyField::IfPresent && r.remaining() > 0))
+        d.requiredTopologyGeneration = r.get_id<TopologyGenerationTag>();
     d.validate();
     return d;
 }
 
-SchedulingRequest dec_request(ByteReader& r) {
+SchedulingRequest dec_request(ByteReader& r, TopologyField topology) {
     SchedulingRequest req;
     req.requestId = r.get_id<SchedulingRequestIdTag>();
     req.generation = r.get_id<SchedulingRequestGenerationTag>();
@@ -228,7 +236,7 @@ SchedulingRequest dec_request(ByteReader& r) {
     req.sourceId = r.get_id<SourceIdTag>();
     req.sourceBootId = r.get_id<SourceBootIdTag>();
     req.submitOrdinal = r.get_u64();
-    req.demand = dec_demand(r);
+    req.demand = dec_demand(r, topology);
     return req;
 }
 
@@ -263,7 +271,7 @@ RankFactor dec_factor(ByteReader& r) {
     if (prov > static_cast<std::uint8_t>(Provenance::Unknown)) throw FabricError(ErrorCode::Corruption, "invalid provenance");
     f.provenance = static_cast<Provenance>(prov);
     f.description = r.get_string();
-    if (!f.value.is_finite()) throw FabricError(ErrorCode::Corruption, "non-finite factor cost");
+    if (!f.value.is_finite() || !std::isfinite(f.weight)) throw FabricError(ErrorCode::Corruption, "non-finite factor cost");
     return f;
 }
 
@@ -366,6 +374,88 @@ CandidateIdentity dec_candidate_id(ByteReader& r) {
     return c;
 }
 
+// Written in id order: equal state always encodes to the same bytes.
+template <typename Set>
+void enc_id_set(ByteWriter& w, const Set& ids) {
+    std::vector<typename Set::value_type> sorted(ids.begin(), ids.end());
+    std::sort(sorted.begin(), sorted.end());
+    w.put_u32(static_cast<std::uint32_t>(sorted.size()));
+    for (const auto id : sorted) w.put_id(id);
+}
+
+template <typename Tag>
+void dec_id_set(ByteReader& r, std::unordered_set<StrongId<Tag>>& ids) {
+    const std::uint64_t n = read_checked_len(r);
+    for (std::uint64_t i = 0; i < n; ++i) ids.insert(r.get_id<Tag>());
+}
+
+Persisted dec_payload(const std::vector<std::byte>& payload, std::uint32_t version) {
+    ByteReader r(payload);
+    Persisted st;
+    st.epoch = r.get_id<CoordinatorEpochTag>();
+    st.authority = r.get_id<AuthorityGenerationTag>();
+    st.nextPlanId = r.get_u64();
+    st.nextSubmitOrdinal = r.get_u64();
+    st.nextEventOrdinal = r.get_u64();
+    st.ingestWatermark = r.get_u64();
+    if (!st.epoch.is_valid() || !st.authority.is_valid())
+        throw FabricError(ErrorCode::Corruption, "invalid coordinator epoch or authority");
+
+    const std::uint64_t nr = read_checked_len(r);
+    st.requests.reserve(nr);
+    { std::unordered_set<SchedulingRequestId> seen;
+      for (std::uint64_t i = 0; i < nr; ++i) {
+          auto req = dec_request(r, version >= 2 ? TopologyField::Present : TopologyField::Absent);
+          if (!seen.insert(req.requestId).second) throw FabricError(ErrorCode::Corruption, "duplicate request id");
+          st.requests.push_back(std::move(req));
+      } }
+
+    const std::uint64_t np = read_checked_len(r);
+    st.plans.reserve(np);
+    { std::unordered_set<PlacementPlanId> seen;
+      std::uint64_t maxPlan = 0;
+      for (std::uint64_t i = 0; i < np; ++i) {
+          auto plan = dec_plan(r);
+          if (!plan.planId.is_valid() || !seen.insert(plan.planId).second) throw FabricError(ErrorCode::Corruption, "duplicate plan id");
+          if (plan.planId.value() > maxPlan) maxPlan = plan.planId.value();
+          st.plans.push_back(std::move(plan));
+      }
+      if (st.nextPlanId <= maxPlan) throw FabricError(ErrorCode::Corruption, "plan id generation regression");
+    }
+
+    const std::uint64_t nc = read_checked_len(r);
+    st.candidateIdentities.reserve(nc);
+    std::unordered_set<CandidateId> known;
+    { for (std::uint64_t i = 0; i < nc; ++i) {
+          auto c = dec_candidate_id(r);
+          if (!known.insert(c.candidateId).second) throw FabricError(ErrorCode::Corruption, "duplicate candidate id");
+          st.candidateIdentities.push_back(std::move(c));
+      } }
+
+    const std::uint64_t nh = read_checked_len(r);
+    st.supersessionHistory.reserve(nh);
+    for (std::uint64_t i = 0; i < nh; ++i) st.supersessionHistory.push_back(r.get_string());
+
+    dec_id_set(r, st.cancelledRequests);
+    if (version >= 2) {
+        dec_id_set(r, st.fencedWorkers);
+        dec_id_set(r, st.fencedSources);
+    }
+
+    // cross-record integrity: selected candidate must be a known identity;
+    // a committed/executing/active plan must carry commitment evidence.
+    for (const auto& plan : st.plans) {
+        if (known.count(plan.selectedCandidate) == 0) throw FabricError(ErrorCode::Corruption, "selected candidate not in candidate set");
+        const auto s = plan.state;
+        if ((s == PlacementLifecycleState::COMMITTED || s == PlacementLifecycleState::AWAITING_EXECUTION ||
+             s == PlacementLifecycleState::ACTIVE) && !plan.hasCommitmentEvidence)
+            throw FabricError(ErrorCode::Corruption, "committed placement without commitment evidence");
+    }
+
+    check_bytes(r);
+    return st;
+}
+
 }  // namespace
 
 void persist_save(const Persisted& state, std::ostream& out) {
@@ -384,18 +474,22 @@ void persist_save(const Persisted& state, std::ostream& out) {
     for (const auto& c : state.candidateIdentities) enc_candidate_id(pw, c);
     pw.put_u32(static_cast<std::uint32_t>(state.supersessionHistory.size()));
     for (const auto& s : state.supersessionHistory) pw.put_string(s);
-    // Written in id order: equal state always encodes to the same bytes.
-    std::vector<SchedulingRequestId> cancelled(state.cancelledRequests.begin(), state.cancelledRequests.end());
-    std::sort(cancelled.begin(), cancelled.end());
-    pw.put_u32(static_cast<std::uint32_t>(cancelled.size()));
-    for (const auto id : cancelled) pw.put_id(id);
+    enc_id_set(pw, state.cancelledRequests);
+    enc_id_set(pw, state.fencedWorkers);
+    enc_id_set(pw, state.fencedSources);
 
     const auto payload = pw.take();
+    if (payload.size() > kMaxPayload) throw FabricError(ErrorCode::Corruption, "snapshot exceeds the payload bound");
+    try {
+        (void)dec_payload(payload, kPersistenceFormatVersion);
+    } catch (const FabricError& e) {
+        throw FabricError(ErrorCode::Corruption, std::string("snapshot could not be loaded again: ") + e.what());
+    }
     const std::uint64_t sum = fnv1a64_digest(payload.data(), payload.size());
 
     ByteWriter head;
     head.put_u32(kPersistenceMagic);
-    head.put_u32(state.formatVersion);
+    head.put_u32(kPersistenceFormatVersion);
     head.put_u8(kPersistenceFlags);
     head.put_u64(static_cast<std::uint64_t>(payload.size()));
     const auto hd = head.take();
@@ -425,7 +519,7 @@ Persisted persist_load(std::istream& in) {
     if (magic != kPersistenceMagic) throw FabricError(ErrorCode::Corruption, "bad magic");
     const std::uint32_t version = hr.get_u32();
     if (version == 0 || version > kPersistenceFormatVersion) throw FabricError(ErrorCode::UnsupportedVersion, "unsupported format version");
-    (void)hr.get_u8();
+    if (hr.get_u8() != kPersistenceFlags) throw FabricError(ErrorCode::Corruption, "unknown format flags");
     const std::uint64_t payLen = hr.get_u64();
     if (payLen > kMaxPayload) throw FabricError(ErrorCode::OversizedFrame, "payload size exceeds bound");
 
@@ -440,77 +534,16 @@ Persisted persist_load(std::istream& in) {
     const std::uint64_t stored = fr.get_u64();
     const std::uint64_t computed = fnv1a64_digest(payload.data(), payload.size());
     if (stored != computed) throw FabricError(ErrorCode::ChecksumMismatch, "checksum mismatch");
-
-    ByteReader r(payload);
-    Persisted st;
-    st.formatVersion = version;
-    st.epoch = r.get_id<CoordinatorEpochTag>();
-    st.authority = r.get_id<AuthorityGenerationTag>();
-    st.nextPlanId = r.get_u64();
-    st.nextSubmitOrdinal = r.get_u64();
-    st.nextEventOrdinal = r.get_u64();
-    st.ingestWatermark = r.get_u64();
-    if (!st.epoch.is_valid()) throw FabricError(ErrorCode::Corruption, "invalid coordinator epoch");
-
-    const std::uint64_t nr = read_checked_len(r);
-    st.requests.reserve(nr);
-    { std::unordered_set<SchedulingRequestId> seen;
-      for (std::uint64_t i = 0; i < nr; ++i) {
-          auto req = dec_request(r);
-          if (!seen.insert(req.requestId).second) throw FabricError(ErrorCode::Corruption, "duplicate request id");
-          st.requests.push_back(std::move(req));
-      } }
-
-    const std::uint64_t np = read_checked_len(r);
-    st.plans.reserve(np);
-    { std::unordered_set<PlacementPlanId> seen;
-      std::uint64_t maxPlan = 0;
-      for (std::uint64_t i = 0; i < np; ++i) {
-          auto plan = dec_plan(r);
-          if (!seen.insert(plan.planId).second) throw FabricError(ErrorCode::Corruption, "duplicate plan id");
-          if (plan.planId.value() > maxPlan) maxPlan = plan.planId.value();
-          st.plans.push_back(std::move(plan));
-      }
-      if (st.nextPlanId <= maxPlan) throw FabricError(ErrorCode::Corruption, "plan id generation regression");
-    }
-
-    const std::uint64_t nc = read_checked_len(r);
-    st.candidateIdentities.reserve(nc);
-    { std::unordered_set<CandidateId> seen;
-      for (std::uint64_t i = 0; i < nc; ++i) {
-          auto c = dec_candidate_id(r);
-          if (!seen.insert(c.candidateId).second) throw FabricError(ErrorCode::Corruption, "duplicate candidate id");
-          st.candidateIdentities.push_back(std::move(c));
-      } }
-
-    const std::uint64_t nh = read_checked_len(r);
-    st.supersessionHistory.reserve(nh);
-    for (std::uint64_t i = 0; i < nh; ++i) st.supersessionHistory.push_back(r.get_string());
-
-    const std::uint64_t ncan = read_checked_len(r);
-    { for (std::uint64_t i = 0; i < ncan; ++i) st.cancelledRequests.insert(r.get_id<SchedulingRequestIdTag>()); }
-
-    // cross-record integrity: selected candidate must be a known identity;
-    // a committed/executing/active plan must carry commitment evidence.
-    for (const auto& plan : st.plans) {
-        bool known = false;
-        for (const auto& c : st.candidateIdentities) if (c.candidateId == plan.selectedCandidate) { known = true; break; }
-        if (!known) throw FabricError(ErrorCode::Corruption, "selected candidate not in candidate set");
-        const auto s = plan.state;
-        if ((s == PlacementLifecycleState::COMMITTED || s == PlacementLifecycleState::AWAITING_EXECUTION ||
-             s == PlacementLifecycleState::ACTIVE) && !plan.hasCommitmentEvidence)
-            throw FabricError(ErrorCode::Corruption, "committed placement without commitment evidence");
-    }
-
-    check_bytes(r);
-    return st;
+    if (in.peek() != std::istream::traits_type::eof())
+        throw FabricError(ErrorCode::Corruption, "trailing garbage after the checksum");
+    return dec_payload(payload, version);
 }
 
 
 
 // --- public model codecs (protocol/worker/coordinator) ---------------
 void encode_request_record(ByteWriter& w, const SchedulingRequest& r) { enc_request(w, r); }
-SchedulingRequest decode_request_record(ByteReader& r) { return dec_request(r); }
+SchedulingRequest decode_request_record(ByteReader& r) { return dec_request(r, TopologyField::IfPresent); }
 void encode_plan_record(ByteWriter& w, const PlacementPlan& p) { enc_plan(w, p); }
 PlacementPlan decode_plan_record(ByteReader& r) { return dec_plan(r); }
 

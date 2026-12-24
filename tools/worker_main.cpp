@@ -7,12 +7,14 @@
 #include "fabric_scheduler/protocol.hpp"
 #include "fabric_scheduler/persistence.hpp"
 #include "fabric_scheduler/coding.hpp"
+#include "arguments.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace fabric;
 
@@ -68,7 +70,7 @@ Candidate make_scenario_candidate(std::uint64_t boot, const std::string& scenari
     c.capacity.storageAvailable = 128_GiB;
     c.capacity.nicBandwidthAvailable = 400_GiB;
     c.capacity.contiguousMemory = true;
-    c.capacity.provenance = Provenance::Measured;
+    c.capacity.provenance = Provenance::Synthetic;
 
     c.health.generation = HealthGeneration(1);
     c.health.ready = true;
@@ -83,7 +85,7 @@ Candidate make_scenario_candidate(std::uint64_t boot, const std::string& scenari
     c.congestion.residualBandwidth = isA2 ? 0.1 : 1.0;
     c.congestion.bandwidthNominal = ByteCount(0);
     c.congestion.bottleneck.clear();
-    c.congestion.provenance = Provenance::Measured;
+    c.congestion.provenance = Provenance::Synthetic;
 
     c.locality.topologyGeneration = TopologyGeneration(1);
     c.locality.numaDistance = isB ? 2 : 0;
@@ -115,41 +117,23 @@ Candidate make_scenario_candidate(std::uint64_t boot, const std::string& scenari
     return c;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-    std::uint16_t port = 0;
-    std::string name = "worker";
-    std::uint64_t boot = 0;
-    std::string mode;
-    std::string scenario;
-    std::uint64_t waitMs = 0;
-
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--port" && i + 1 < argc) {
-            port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
-        } else if (a == "--name" && i + 1 < argc) {
-            name = argv[++i];
-        } else if (a == "--boot" && i + 1 < argc) {
-            boot = std::stoull(argv[++i]);
-        } else if (a == "--mode" && i + 1 < argc) {
-            mode = argv[++i];
-        } else if (a == "--scenario" && i + 1 < argc) {
-            scenario = argv[++i];
-        } else if (a == "--wait-ms" && i + 1 < argc) {
-            waitMs = std::stoull(argv[++i]);
-        } else if (a == "--help") {
-            std::cout << "usage: worker_main --port <p> --name <n> --boot <b> --mode <A|B|A2>\n";
-            return 0;
-        }
+// Sends one request and tells whether the coordinator accepted it.
+bool accepted(TcpChannel& ch, const std::string& name, MessageType type, std::vector<std::byte> payload) {
+    ch.send_frame(type, payload);
+    const auto [answer, body] = ch.recv_frame();
+    if (answer == type) return true;
+    std::cerr << "worker " << name << ": " << to_string(type) << " was refused";
+    if (answer == MessageType::ERROR) {
+        ByteReader r(body);
+        (void)r.get_u16();
+        std::cerr << ": " << r.get_string();
     }
+    std::cerr << std::endl;
+    return false;
+}
 
-    if (scenario.empty()) scenario = mode;
-    if (scenario.empty()) scenario = "A";
-
+int run(std::uint16_t port, const std::string& name, std::uint64_t boot, const std::string& scenario, std::uint64_t waitMs) {
     WinsockInit winsock;
-
     auto channel = TcpChannel::connect("127.0.0.1", port);
     if (!channel) {
         std::cerr << "worker " << name << ": connect to coordinator failed\n";
@@ -163,7 +147,7 @@ int main(int argc, char** argv) {
         w.put_u64(boot);
         w.put_u64(boot);
         w.put_string(name);
-        ch.send_frame(MessageType::REGISTER, w.take());
+        if (!accepted(ch, name, MessageType::REGISTER, w.take())) return 1;
     }
 
     if (waitMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
@@ -171,27 +155,64 @@ int main(int argc, char** argv) {
     // Publish the scenario candidate (PUBLISH_RESOURCE carries the whole
     // candidate snapshot).
     {
-        Candidate cand = make_scenario_candidate(boot, scenario);
         ByteWriter w;
-        encode_candidate_record(w, cand);
-        ch.send_frame(MessageType::PUBLISH_RESOURCE, w.take());
+        encode_candidate_record(w, make_scenario_candidate(boot, scenario));
+        if (!accepted(ch, name, MessageType::PUBLISH_RESOURCE, w.take())) return 1;
     }
-
     std::cout << "PUBLISHED " << name << std::endl;
-    std::cout.flush();
 
     // Keep the connection open so the coordinator sees the worker as alive.
-    while (true) {
-        try {
-            auto [type, payload] = ch.recv_frame();
-            (void)payload;
-            if (type == MessageType::SHUTDOWN) break;
-            if (type == MessageType::ERROR) {
-                std::cerr << "worker " << name << ": received ERROR frame\n";
-            }
-        } catch (...) {
-            break;
-        }
+    try {
+        while (ch.recv_frame().first != MessageType::SHUTDOWN) {}
+    } catch (const FabricError&) {
+        // The coordinator is gone.
     }
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::uint16_t port = 0;
+    std::string name = "worker";
+    std::uint64_t boot = 0;
+    std::string mode;
+    std::string scenario;
+    std::uint64_t waitMs = 0;
+    const char* const usage =
+        "usage: worker_main --port <p> --boot <b> [--name <n>] [--mode <A|B|A2>] [--scenario <A|B|A2>] [--wait-ms <ms>]\n";
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--help") {
+            std::cout << usage;
+            return 0;
+        }
+        const char* const v = i + 1 < argc ? argv[++i] : nullptr;
+        bool good = v != nullptr;
+        if (good && a == "--port") good = fabric_tools::parse_number(v, port);
+        else if (good && a == "--boot") good = fabric_tools::parse_number(v, boot);
+        else if (good && a == "--wait-ms") good = fabric_tools::parse_number(v, waitMs);
+        else if (good && a == "--name") name = v;
+        else if (good && a == "--mode") mode = v;
+        else if (good && a == "--scenario") scenario = v;
+        else good = false;
+        if (!good) {
+            std::cerr << usage;
+            return 2;
+        }
+    }
+
+    if (scenario.empty()) scenario = mode;
+    if (scenario.empty()) scenario = "A";
+    if (port == 0 || boot == 0 || (scenario != "A" && scenario != "B" && scenario != "A2")) {
+        std::cerr << usage;
+        return 2;
+    }
+    try {
+        return run(port, name, boot, scenario, waitMs);
+    } catch (const std::exception& e) {
+        std::cerr << "worker " << name << ": " << e.what() << std::endl;
+        return 1;
+    }
 }

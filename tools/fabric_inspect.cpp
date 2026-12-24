@@ -26,7 +26,7 @@ Candidate mk(CandidateId id, std::uint32_t numa, ByteCount vram, ByteCount host,
     c.capacity.vramAvailable = vram; c.capacity.hostMemoryAvailable = host;
     c.capacity.pinnedMemoryAvailable = 1_GiB; c.capacity.cpuAvailable = CoreCount(16);
     c.capacity.storageAvailable = 64_GiB; c.capacity.contiguousMemory = true;
-    c.capacity.provenance = Provenance::Measured;
+    c.capacity.provenance = Provenance::Synthetic;
     c.health.generation = HealthGeneration(1); c.health.ready = !unready;
     c.health.healthScore = unready ? 0.0 : 1.0;
     c.health.degradationReason = unready ? "ECC uncorrectable" : "";
@@ -35,7 +35,7 @@ Candidate mk(CandidateId id, std::uint32_t numa, ByteCount vram, ByteCount host,
     c.reservation.provenance = Provenance::Reported;
     c.congestion.generation = CongestionGeneration(1); c.congestion.congestion = cong;
     c.congestion.residualBandwidth = cong > 0.9 ? 0.1 : 1.0 - cong;
-    c.congestion.provenance = Provenance::Measured;
+    c.congestion.provenance = Provenance::Synthetic;
     c.locality.topologyGeneration = TopologyGeneration(1); c.locality.numaDistance = numa;
     c.locality.pcieHops = numa == 0 ? 1 : numa + 1; c.locality.provenance = Provenance::Reported;
     c.communication.planGeneration = CommunicationPlanGeneration(1);
@@ -73,7 +73,7 @@ int main() {
     sched.ingest_candidate(mk(CandidateId(50), 4, 8_GiB, 8_GiB, false, false, 0.95));
     AlwaysReadyDependency dep; AllowAllPolicy pol;
     const PlacementDecision d = sched.schedule(req(), &dep, &pol);
-    std::printf("=== Fabric Scheduler inspection ===\n");
+    std::printf("=== Fabric Scheduler inspection (synthetic candidates) ===\n");
     std::printf("produced plan: %s\n", d.producedPlan ? "yes" : "no");
     std::printf("eligible (ranked): ");
     for (const auto c : d.eligible) std::printf("%llu ", (unsigned long long)c.value());
@@ -98,5 +98,5 @@ int main() {
         std::printf("%s\n", ex.why.c_str());
     }
     std::printf("inspection done\n");
-    return 0;
+    return d.producedPlan ? 0 : 1;
 }

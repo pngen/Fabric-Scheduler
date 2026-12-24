@@ -4,11 +4,13 @@
 #include <ws2tcpip.h>
 #include <cstring>
 #include <array>
+#include <mutex>
 #include <utility>
 
 namespace fabric {
 
 namespace {
+std::mutex winsockMutex;
 bool winsockStarted = false;
 int winsockRefs = 0;
 
@@ -17,6 +19,7 @@ std::uintptr_t from_socket(SOCKET s) { return static_cast<std::uintptr_t>(s); }
 }  // namespace
 
 WinsockInit::WinsockInit() {
+    std::lock_guard<std::mutex> g(winsockMutex);
     if (winsockRefs == 0) {
         WSADATA data;
         if (WSAStartup(MAKEWORD(2, 2), &data) != 0) throw FabricError(ErrorCode::ProtocolError, "WSAStartup failed");
@@ -26,6 +29,7 @@ WinsockInit::WinsockInit() {
 }
 
 WinsockInit::~WinsockInit() {
+    std::lock_guard<std::mutex> g(winsockMutex);
     if (winsockRefs > 0) {
         --winsockRefs;
         if (winsockRefs == 0 && winsockStarted) { WSACleanup(); winsockStarted = false; }
@@ -44,13 +48,13 @@ void TcpChannel::close() {
 }
 
 std::optional<TcpChannel> TcpChannel::connect(const std::string& host, std::uint16_t port) {
-    SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return std::nullopt;
     struct sockaddr_in addr;
     std::memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) return std::nullopt;
+    SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return std::nullopt;
     if (::connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
         closesocket(s);
         return std::nullopt;
@@ -101,13 +105,26 @@ std::pair<MessageType, std::vector<std::byte>> TcpChannel::recv_frame() {
     return { h.type, std::move(payload) };
 }
 
-TcpListener::~TcpListener() { if (listener_ != 0) { closesocket(to_socket(listener_)); listener_ = 0; } }
+void TcpChannel::interrupt() const {
+    if (socket_ == 0) return;
+    ::shutdown(to_socket(socket_), SD_BOTH);
+    ::CancelIoEx(reinterpret_cast<HANDLE>(to_socket(socket_)), nullptr);
+}
+
+TcpListener::~TcpListener() { close(); }
+
+void TcpListener::close() {
+    const std::uintptr_t s = listener_.exchange(0);
+    if (s != 0) closesocket(to_socket(s));
+}
 
 std::uint16_t TcpListener::listen(std::uint16_t port) {
+    if (listener_.load() != 0) throw FabricError(ErrorCode::ProtocolError, "already listening");
     SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) throw FabricError(ErrorCode::ProtocolError, "socket() failed");
-    BOOL reuse = TRUE;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    // Nobody else may bind the port while it is served.
+    BOOL exclusive = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
     struct sockaddr_in addr;
     std::memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -121,7 +138,10 @@ std::uint16_t TcpListener::listen(std::uint16_t port) {
     if (port == 0) {
         struct sockaddr_in bound;
         int len = sizeof(bound);
-        getsockname(s, reinterpret_cast<struct sockaddr*>(&bound), &len);
+        if (getsockname(s, reinterpret_cast<struct sockaddr*>(&bound), &len) == SOCKET_ERROR) {
+            closesocket(s);
+            throw FabricError(ErrorCode::ProtocolError, "getsockname() failed");
+        }
         port = ntohs(bound.sin_port);
     }
     listener_ = from_socket(s);
@@ -129,8 +149,9 @@ std::uint16_t TcpListener::listen(std::uint16_t port) {
 }
 
 std::optional<TcpChannel> TcpListener::accept() {
-    if (listener_ == 0) return std::nullopt;
-    SOCKET c = ::accept(to_socket(listener_), nullptr, nullptr);
+    const std::uintptr_t s = listener_.load();
+    if (s == 0) return std::nullopt;
+    SOCKET c = ::accept(to_socket(s), nullptr, nullptr);
     if (c == INVALID_SOCKET) return std::nullopt;
     return TcpChannel(from_socket(c));
 }

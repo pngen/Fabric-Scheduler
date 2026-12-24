@@ -59,6 +59,8 @@ public:
     void set_epoch(CoordinatorEpoch newEpoch);
     AuthorityGeneration current_authority() const;
 
+    // A fenced boot stays fenced, also after persistence and recovery.
+    bool worker_fenced(WorkerBootId bootId) const;
     void fence_worker(WorkerBootId bootId);
     void fence_source(SourceBootId bootId);
     void ingest_candidate(Candidate candidate);
@@ -71,6 +73,8 @@ public:
 
     ResourceCommitResult commit(PlacementPlanId planId, ResourceBroker& broker);
     ExecutionHandoff handoff(PlacementPlanId planId, ExecutionFabric& exec);
+    // Current only when the given generations match the plan and the evidence and
+    // authority this scheduler holds still do.
     RevalidationResult revalidate(PlacementPlanId planId, const GenerationFingerprint& current);
 
     void cancel(SchedulingRequestId requestId, std::string reason = {});
@@ -79,6 +83,8 @@ public:
 
     // --- persistence -----------------------------------------------------
     Persisted snapshot() const;
+    // Takes over the durable records. An epoch, authority, plan id or fence that
+    // this scheduler already knows is never taken back.
     void restore(Persisted snapshot);
 
     PlacementExplanation explain(PlacementPlanId planId) const;

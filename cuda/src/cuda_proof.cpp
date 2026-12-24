@@ -4,12 +4,12 @@
 #include "fabric_scheduler/adapters/dependency.hpp"
 #include "fabric_scheduler/revalidation.hpp"
 #include "fabric_cuda.h"
-#include <cassert>
+#include "host_capacity.hpp"
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
-#include <sstream>
+#include <stdexcept>
 
 using namespace fabric;
 
@@ -69,18 +69,14 @@ Candidate make_real_candidate(DeviceId id, const FabricCudaDeviceInfo& info,
     c.capacity.generation = capGen;
     c.capacity.vramTotal = ByteCount(info.totalBytes);
     c.capacity.vramAvailable = ByteCount(info.freeBytes);
-    c.capacity.hostMemoryAvailable = 32_GiB;
-    c.capacity.pinnedMemoryAvailable = 1_GiB;
-    c.capacity.cpuAvailable = CoreCount(16);
-    c.capacity.storageAvailable = 64_GiB;
-    c.capacity.nicBandwidthAvailable = 4_GiB;
+    if (!measure_host_capacity(c.capacity)) throw std::runtime_error("host capacity cannot be measured");
     c.capacity.contiguousMemory = true;
     c.capacity.provenance = Provenance::Measured;
     c.health.generation = HealthGeneration(1); c.health.ready = true; c.health.healthScore = 1.0;
-    c.health.provenance = Provenance::Measured;
+    c.health.provenance = Provenance::Reported;
     c.reservation.generation = ReservationGeneration(1); c.reservation.provenance = Provenance::Reported;
     c.congestion.generation = congGen; c.congestion.congestion = 0.0; c.congestion.residualBandwidth = 1.0;
-    c.congestion.provenance = Provenance::Measured;
+    c.congestion.provenance = Provenance::Synthetic;   // nothing measures it here
     c.locality.topologyGeneration = TopologyGeneration(1);
     c.locality.numaDistance = 0; c.locality.pcieHops = 1; c.locality.provenance = Provenance::Derived;
     c.communication.planGeneration = CommunicationPlanGeneration(1); c.communication.provenance = Provenance::Derived;
@@ -127,7 +123,7 @@ int main() {
                 info.name, info.major, info.minor, info.totalBytes, info.freeBytes);
 
     unsigned long long baselineBefore = 0;
-    fs_cuda_memfree(device, &baselineBefore);
+    if (fs_cuda_memfree(device, &baselineBefore) != 0) { std::printf("baseline unknown\n"); return 16; }
 
     Scheduler::Config cfg; cfg.policy.generation = PolicyGeneration(1);
     cfg.maxCandidatesPerRequest = CoreCount(16);
@@ -162,7 +158,7 @@ int main() {
     if (parity != 1.0) { std::printf("parity mismatch\n"); return 9; }
 
     unsigned long long baselineAfter = 0;
-    fs_cuda_memfree(device, &baselineAfter);
+    if (fs_cuda_memfree(device, &baselineAfter) != 0) { std::printf("baseline unknown\n"); return 16; }
     if (baselineAfter + (4ull << 20) < baselineBefore) {
         std::printf("device memory not restored: before=%llu after=%llu\n", baselineBefore, baselineAfter);
         return 10;
@@ -186,7 +182,8 @@ int main() {
                                                CapacityGeneration(2), DeviceGeneration(2), CongestionGeneration(2), CandidateGeneration(7)));
     PlacementDecision d2 = sched.schedule(make_request(SchedulingRequestId(2), WorkloadDemandId(2)), &dep, &pol);
     if (!d2.producedPlan) { std::printf("fresh plan missing\n"); return 13; }
-    OkBroker broker2; sched.commit(d2.plan.planId, broker2);
+    OkBroker broker2;
+    if (!sched.commit(d2.plan.planId, broker2).succeeded) { std::printf("fresh commit failed\n"); return 17; }
     ExecutionHandoff h2 = sched.handoff(d2.plan.planId, exec);
     if (!h2.authorized) { std::printf("fresh handoff not authorized\n"); return 14; }
     double parity2 = 0.0;

@@ -78,11 +78,22 @@ void apply_candidate_generations(GenerationFingerprint& fp, const Candidate& c) 
     fp.capacity = c.capacity.generation;
     fp.reservation = c.reservation.generation;
     fp.congestion = c.congestion.generation;
-    fp.resource = c.bindings.empty() ? ResourceGeneration(1) : c.bindings.front().resourceGeneration;
-    fp.capability = c.bindings.empty() ? CapabilityGeneration(1) : c.bindings.front().capabilityGeneration;
+    fp.resource = c.bindings.empty() ? ResourceGeneration(0) : c.bindings.front().resourceGeneration;
+    fp.capability = c.bindings.empty() ? CapabilityGeneration(0) : c.bindings.front().capabilityGeneration;
     fp.health = c.health.generation;
     fp.residency = c.residency.residencyGeneration;
     fp.communicationPlan = c.communication.planGeneration;
+}
+
+std::string bounded(std::string text) {
+    if (text.size() > kMaxEvidenceText) text.resize(kMaxEvidenceText);
+    return text;
+}
+
+// A plan whose resources are committed or in use.
+bool holds_resources(PlacementLifecycleState s) {
+    return s == PlacementLifecycleState::COMMITTED || s == PlacementLifecycleState::AWAITING_EXECUTION ||
+           s == PlacementLifecycleState::ACTIVE;
 }
 
 }  // namespace
@@ -109,6 +120,8 @@ public:
     std::map<PlacementPlanId, PlacementPlan> plans;
     std::map<SchedulingRequestId, PlacementPlanId> latestPlanByRequest;
     std::vector<std::string> supersessionHistory;
+    // When a request was superseded, for passes that began before that.
+    std::map<SchedulingRequestId, std::uint64_t> supersededAt;
     std::unordered_set<SchedulingRequestId> cancelledRequests;
     std::unordered_set<WorkerBootId> fencedWorkers;
     std::unordered_set<SourceBootId> fencedSources;
@@ -133,7 +146,49 @@ std::string stale_evidence(const SchedulerState& st, const PlacementPlan& plan) 
     apply_candidate_generations(current, it->second);
     const RevalidationResult rr = revalidate_plan(plan, current);
     if (!rr.current) return "selected candidate evidence changed: " + rr.changes.front();
+    // The devices of the plan are those of the generation it was made from.
+    if (it->second.candidateGeneration != plan.selectedCandidateGeneration)
+        return "selected candidate was published again";
     return {};
+}
+
+PlacementPlan* latest_plan(SchedulerState& st, SchedulingRequestId request) {
+    const auto it = st.latestPlanByRequest.find(request);
+    if (it == st.latestPlanByRequest.end()) return nullptr;
+    const auto pit = st.plans.find(it->second);
+    return pit == st.plans.end() ? nullptr : &pit->second;
+}
+
+// Why no plan may be made for the request any more; empty when one may. Throws
+// for a request that is older than what is already known of it.
+std::string request_ended(SchedulerState& st, const SchedulingRequest& request, std::uint64_t begun) {
+    if (st.cancelledRequests.count(request.requestId)) return "request cancelled";
+    const auto sup = st.supersededAt.find(request.requestId);
+    if (sup != st.supersededAt.end() && sup->second >= begun) return "request superseded";
+    const PlacementPlan* previous = latest_plan(st, request.requestId);
+    const auto known = st.requests.find(request.requestId);
+    if ((previous != nullptr && previous->requestGeneration > request.generation) ||
+        (known != st.requests.end() && known->second.generation > request.generation))
+        throw FabricError(ErrorCode::StaleGeneration,
+                          "scheduling request generation is older than the latest one of this request");
+    return {};
+}
+
+// Drops the oldest finished plans and supersession notes beyond the configured
+// history. The latest plan of a request stays: it fences older generations.
+void trim_history(SchedulerState& st) {
+    const std::uint64_t limit = st.policy.maxHistoryEntries;
+    if (limit == 0) return;
+    if (st.supersessionHistory.size() > limit)
+        st.supersessionHistory.erase(st.supersessionHistory.begin(),
+                                     st.supersessionHistory.end() - static_cast<std::ptrdiff_t>(limit));
+    std::vector<PlacementPlanId> finished;
+    for (const auto& [id, plan] : st.plans) {
+        const auto latest = st.latestPlanByRequest.find(plan.requestId);
+        if (is_terminal(plan.state) && latest != st.latestPlanByRequest.end() && latest->second != id)
+            finished.push_back(id);
+    }
+    for (std::size_t i = 0; i + limit < finished.size(); ++i) st.plans.erase(finished[i]);
 }
 
 // A fenced boot no longer vouches for its evidence: every plan still relying on
@@ -151,8 +206,13 @@ void invalidate_plans(SchedulerState& st, FromFencedBoot fromFencedBoot) {
 }  // namespace
 
 Scheduler::Scheduler(Config config) : state_(std::make_unique<SchedulerState>()) {
+    // A weight that is not a finite cost would leave the ranking without an order.
+    for (const double w : config.rankOptions.weights.weight)
+        if (!std::isfinite(w) || w < 0.0) throw FabricError(ErrorCode::NonFinite, "ranking weight is not a finite cost");
     state_->policy = config.policy;
     state_->rankOptions = config.rankOptions;
+    if (!config.policy.allowEnergyRanking)
+        state_->rankOptions.weights.weight[rank_factor_index(RankFactorKind::EnergyPower)] = 0.0;
     state_->maxCandidatesPerRequest = config.maxCandidatesPerRequest;
     state_->authority = config.initialAuthority;
 }
@@ -192,6 +252,12 @@ void Scheduler::ingest_candidate(Candidate candidate) {
         !candidate.communication.estimatedCost.is_finite() || !candidate.communication.derivedPathCost.is_finite() ||
         !candidate.communication.collectiveCost.is_finite() || !candidate.memoryMovementCost.is_finite())
         throw FabricError(ErrorCode::NonFinite, "candidate evidence carries a non-finite value");
+    std::vector<const std::string*> texts{
+        &candidate.health.degradationReason, &candidate.reservation.reservationId, &candidate.congestion.bottleneck,
+        &candidate.locality.topologyGroup, &candidate.communication.planId, &candidate.residency.moveSource};
+    for (const auto& b : candidate.bindings) texts.push_back(&b.pcieRoot);
+    for (const std::string* s : texts)
+        if (s->size() > kMaxEvidenceText) throw FabricError(ErrorCode::InvalidArgument, "candidate evidence text is too long");
     std::lock_guard<std::mutex> g(state_->mu);
     if (state_->fencedWorkers.count(candidate.workerBootId))
         throw FabricError(ErrorCode::StaleAuthority, "candidate published by a fenced worker boot");
@@ -203,11 +269,17 @@ void Scheduler::ingest_candidate(Candidate candidate) {
         // A same-id candidate may refresh only at a strictly higher generation.
         if (candidate.candidateGeneration.value() <= it->second.candidateGeneration.value())
             throw FabricError(ErrorCode::InvalidArgument, "duplicate or stale candidate id (must refresh at higher generation)");
+        if (candidate.workerId != it->second.workerId && !publisher_fenced(*state_, it->second))
+            throw FabricError(ErrorCode::StaleAuthority, "candidate id belongs to another live worker");
         it->second = std::move(candidate);
         state_->knownIdentities[identity.candidateId] = identity;
         ++state_->ingestWatermark;
         return;
     }
+    // After a recovery the evidence is republished, but never an older one.
+    const auto known = state_->knownIdentities.find(candidate.candidateId);
+    if (known != state_->knownIdentities.end() && candidate.candidateGeneration < known->second.candidateGeneration)
+        throw FabricError(ErrorCode::StaleGeneration, "candidate generation is older than the known one");
     state_->candidates.emplace(candidate.candidateId, std::move(candidate));
     state_->knownIdentities[identity.candidateId] = identity;
     ++state_->ingestWatermark;
@@ -218,11 +290,12 @@ std::size_t Scheduler::ingest_watermark() const { std::lock_guard<std::mutex> g(
 
 namespace {
 GenerationFingerprint make_fingerprint(const Candidate& c, const SchedulingRequest& req,
-                                     const DependencyView* dep, CoordinatorEpoch epoch) {
+                                     const DependencyView* dep, CoordinatorEpoch epoch,
+                                     PolicyGeneration policy) {
     GenerationFingerprint fp;
     apply_candidate_generations(fp, c);
-    fp.policy = req.demand.policyGeneration.is_valid() ? req.demand.policyGeneration : PolicyGeneration(1);
-    fp.dependency = dep ? dep->generation() : DependencyGeneration(1);
+    fp.policy = req.demand.policyGeneration.is_valid() ? req.demand.policyGeneration : policy;
+    fp.dependency = dep ? dep->generation() : DependencyGeneration(0);
     fp.coordinatorEpoch = epoch;
     return fp;
 }
@@ -230,20 +303,24 @@ GenerationFingerprint make_fingerprint(const Candidate& c, const SchedulingReque
 
 PlacementDecision Scheduler::schedule(const SchedulingRequest& request,
                                      const DependencyView* dep, const PolicyVeto* policy) {
+    if (!request.requestId.is_valid() || !request.generation.is_valid())
+        throw FabricError(ErrorCode::InvalidArgument, "scheduling request identity or generation missing");
     request.demand.validate();
 
     PlacementDecision decision;
     decision.request = request;
+    SchedulingRequest evaluated = request;
+    if (state_->policy.requireFaultDiversity) evaluated.demand.failureDomains.avoidSingleRoot = true;
+    std::uint64_t begun = 0;
 
     std::vector<Candidate> snapshot;
     std::vector<char> fenced;
     {
         std::lock_guard<std::mutex> g(state_->mu);
         // Cancellation stops new plan work for the request.
-        if (state_->cancelledRequests.count(request.requestId)) {
-            decision.summary = "request cancelled";
-            return decision;
-        }
+        begun = state_->nextEventOrdinal;
+        decision.summary = request_ended(*state_, request, begun);
+        if (!decision.summary.empty()) return decision;
         snapshot.reserve(state_->candidates.size());
         fenced.reserve(state_->candidates.size());
         for (const auto& [id, cand] : state_->candidates) {
@@ -264,7 +341,7 @@ PlacementDecision Scheduler::schedule(const SchedulingRequest& request,
             er.status = EligibilityStatus::REVALIDATION_REQUIRED;
             er.reason = "candidate was published by a fenced worker or source boot";
         } else {
-            er = state_->hardFilter.evaluate(request, cand, dep, policy);
+            er = state_->hardFilter.evaluate(evaluated, cand, dep, policy);
         }
         if (er.eligible()) {
             eligible.push_back({ state_->ranker.evaluate(request, cand, state_->rankOptions), &cand });
@@ -273,7 +350,7 @@ PlacementDecision Scheduler::schedule(const SchedulingRequest& request,
             ra.candidateId = cand.candidateId;
             ra.candidateGeneration = cand.candidateGeneration;
             ra.status = er.status;
-            ra.reason = er.reason;
+            ra.reason = bounded(er.reason);
             decision.rejections.push_back(std::move(ra));
             decision.disqualified.push_back(cand.candidateId);
         }
@@ -284,15 +361,14 @@ PlacementDecision Scheduler::schedule(const SchedulingRequest& request,
 
     for (const auto& e : eligible) decision.eligible.push_back(e.rank.candidateId);
 
-    if (!eligible.empty()) {
+    {
         std::lock_guard<std::mutex> g(state_->mu);
-        // The request may have been cancelled, and evidence may have been
-        // refreshed or fenced, while the candidates were evaluated outside the
+        // The request may have been cancelled or superseded, and evidence may have
+        // been refreshed or fenced, while the candidates were evaluated outside the
         // lock. Only entries that are still current may be planned.
-        if (state_->cancelledRequests.count(request.requestId)) {
-            decision.summary = "request cancelled";
-            return decision;
-        }
+        decision.summary = request_ended(*state_, request, begun);
+        if (!decision.summary.empty()) return decision;
+        state_->requests[request.requestId] = request;
         std::vector<const Entry*> current;
         current.reserve(eligible.size());
         for (const auto& e : eligible) {
@@ -302,22 +378,19 @@ PlacementDecision Scheduler::schedule(const SchedulingRequest& request,
             if (publisher_fenced(*state_, it->second)) continue;
             current.push_back(&e);
         }
+        PlacementPlan* previous = latest_plan(*state_, request.requestId);
         if (current.empty()) {
-            decision.summary = "candidate evidence changed during scheduling";
+            // A newer request replaces the older one also when it finds no place.
+            if (previous != nullptr && is_unresolved(previous->state) &&
+                previous->requestGeneration < request.generation) {
+                previous->supersessionReason = "superseded by a newer generation of the request";
+                force_state(*previous, PlacementLifecycleState::SUPERSEDED, state_->nextEventOrdinal++);
+            }
+            decision.summary = !eligible.empty()            ? "candidate evidence changed during scheduling"
+                               : decision.rejections.empty() ? "no candidates"
+                                                             : "all candidates hard-rejected";
             return decision;
         }
-
-        // A newer plan supersedes the older unresolved plan of the same request;
-        // a request older than the one already planned is stale.
-        PlacementPlan* previous = nullptr;
-        const auto prevIt = state_->latestPlanByRequest.find(request.requestId);
-        if (prevIt != state_->latestPlanByRequest.end()) {
-            const auto pit = state_->plans.find(prevIt->second);
-            if (pit != state_->plans.end()) previous = &pit->second;
-        }
-        if (previous != nullptr && previous->requestGeneration.value() > request.generation.value())
-            throw FabricError(ErrorCode::StaleGeneration,
-                              "scheduling request generation is older than the latest plan for this request");
 
         const Entry& winner = *current.front();
         PlacementPlan plan;
@@ -327,16 +400,19 @@ PlacementDecision Scheduler::schedule(const SchedulingRequest& request,
         plan.requestGeneration = request.generation;
         plan.selectedCandidate = winner.rank.candidateId;
         plan.selectedCandidateGeneration = winner.rank.candidateGeneration;
-        const std::size_t maxFallback = state_->policy.maxFallbackCandidates.value() > 0
+        // The selected candidate and its fallbacks stay within every stated limit.
+        std::size_t maxFallback = state_->policy.maxFallbackCandidates.value() > 0
             ? state_->policy.maxFallbackCandidates.value() : current.size() - 1;
+        for (const CoreCount limit : {state_->policy.maxCandidateCount, state_->maxCandidatesPerRequest})
+            if (limit.value() > 0) maxFallback = std::min<std::size_t>(maxFallback, limit.value() - 1);
         for (std::size_t i = 1; i < current.size() && i <= maxFallback; ++i)
             plan.fallbackCandidates.push_back(current[i]->rank.candidateId);
-        plan.bindings = winner.candidate->bindings;
-        plan.claims = build_claims(winner.candidate->bindings);
+        plan.bindings = select_bindings(request.demand, *winner.candidate);
+        plan.claims = build_claims(plan.bindings);
         plan.communicationPlan = winner.candidate->communication.planGeneration;
         plan.selectedFactors = winner.rank.factors;
         plan.rejectedAlternatives = decision.rejections;
-        plan.generations = make_fingerprint(*winner.candidate, request, dep, state_->epoch);
+        plan.generations = make_fingerprint(*winner.candidate, request, dep, state_->epoch, state_->policy.generation);
         plan.policyGeneration = request.demand.policyGeneration.is_valid()
             ? request.demand.policyGeneration : state_->policy.generation;
         plan.authorityGeneration = state_->authority;
@@ -361,10 +437,7 @@ PlacementDecision Scheduler::schedule(const SchedulingRequest& request,
         decision.plan = std::move(plan);
         decision.producedPlan = true;
         decision.summary = "selected candidate " + std::to_string(winner.rank.candidateId.value());
-    } else {
-        std::lock_guard<std::mutex> g(state_->mu);
-        state_->requests[request.requestId] = request;
-        decision.summary = decision.rejections.empty() ? "no candidates" : "all candidates hard-rejected";
+        trim_history(*state_);
     }
 
     return decision;
@@ -387,19 +460,25 @@ ResourceCommitResult Scheduler::commit(PlacementPlanId planId, ResourceBroker& b
     {
         std::lock_guard<std::mutex> g(state_->mu);
         auto it = state_->plans.find(planId);
-        if (it == state_->plans.end()) return { false, "", ResourceGeneration(1), "unknown placement plan", false };
+        if (it == state_->plans.end()) return { false, "", ResourceGeneration(0), "unknown placement plan", false };
         auto& plan = it->second;
         if (plan.state != PlacementLifecycleState::PLAN_READY)
-            return { false, "", ResourceGeneration(1), "placement plan is not PLAN_READY", false };
+            return { false, "", ResourceGeneration(0), "placement plan is not PLAN_READY", false };
         if (state_->cancelledRequests.count(plan.requestId))
-            return { false, "", ResourceGeneration(1), "request cancelled", false };
+            return { false, "", ResourceGeneration(0), "request cancelled", false };
         if (plan.authorityGeneration != state_->authority)
-            return { false, "", ResourceGeneration(1), "stale authority", false };
+            return { false, "", ResourceGeneration(0), "stale authority", false };
+        // One generation of a request is placed once.
+        for (const auto& [id, other] : state_->plans) {
+            if (id != planId && other.requestId == plan.requestId && other.requestGeneration == plan.requestGeneration &&
+                (holds_resources(other.state) || other.state == PlacementLifecycleState::AWAITING_RESOURCE_COMMIT))
+                return { false, "", ResourceGeneration(0), "another plan of this request holds its resources", false };
+        }
         // Revalidation before resource commit: stale evidence commits nothing.
         const std::string stale = stale_evidence(*state_, plan);
         if (!stale.empty()) {
             advance_local(plan, PlacementLifecycleState::REVALIDATION_REQUIRED, state_->nextEventOrdinal++);
-            return { false, "", ResourceGeneration(1), stale, false };
+            return { false, "", ResourceGeneration(0), stale, false };
         }
         claims = plan.claims;
         advance_local(plan, PlacementLifecycleState::AWAITING_RESOURCE_COMMIT, state_->nextEventOrdinal++);
@@ -516,6 +595,17 @@ RevalidationResult Scheduler::revalidate(PlacementPlanId planId, const Generatio
     auto it = state_->plans.find(planId);
     if (it == state_->plans.end()) throw FabricError(ErrorCode::UnknownState, "unknown placement plan");
     auto res = revalidate_plan(it->second, current);
+    if (!is_terminal(it->second.state)) {
+        if (it->second.authorityGeneration != state_->authority) {
+            res.current = false;
+            res.changes.emplace_back("authority generation advanced");
+        }
+        const std::string stale = stale_evidence(*state_, it->second);
+        if (!stale.empty()) {
+            res.current = false;
+            res.changes.push_back(stale);
+        }
+    }
     // A terminal plan stays terminal: revalidation never revives it.
     if (!res.current && !is_terminal(it->second.state))
         force_state(it->second, PlacementLifecycleState::REVALIDATION_REQUIRED, state_->nextEventOrdinal++);
@@ -532,10 +622,15 @@ void Scheduler::cancel(SchedulingRequestId requestId, std::string reason) {
         if (plan.requestId == requestId && !is_terminal(plan.state))
             force_state(plan, PlacementLifecycleState::CANCELLED, state_->nextEventOrdinal++);
     }
+    trim_history(*state_);
 }
 
 void Scheduler::supersede(SchedulingRequestId oldRequest, SchedulingRequestId newRequest, std::string reason) {
+    if (oldRequest == newRequest)
+        throw FabricError(ErrorCode::InvalidArgument, "a request cannot supersede itself");
+    reason = bounded(std::move(reason));
     std::lock_guard<std::mutex> g(state_->mu);
+    state_->supersededAt[oldRequest] = state_->nextEventOrdinal++;
     PlacementPlanId newPlanId(0);
     const auto nit = state_->latestPlanByRequest.find(newRequest);
     if (nit != state_->latestPlanByRequest.end()) newPlanId = nit->second;
@@ -550,6 +645,7 @@ void Scheduler::supersede(SchedulingRequestId oldRequest, SchedulingRequestId ne
     std::ostringstream oss;
     oss << "request superseded: " << oldRequest.value() << " by " << newRequest.value() << "; " << reason;
     state_->supersessionHistory.push_back(oss.str());
+    trim_history(*state_);
 }
 
 PlacementExplanation Scheduler::explain(PlacementPlanId planId) const {
@@ -605,6 +701,11 @@ std::optional<Candidate> Scheduler::candidate(CandidateId candidateId) const {
 
 
 
+bool Scheduler::worker_fenced(WorkerBootId bootId) const {
+    std::lock_guard<std::mutex> g(state_->mu);
+    return state_->fencedWorkers.count(bootId) != 0;
+}
+
 void Scheduler::fence_worker(WorkerBootId bootId) {
     std::lock_guard<std::mutex> g(state_->mu);
     state_->fencedWorkers.insert(bootId);
@@ -632,6 +733,8 @@ Persisted Scheduler::snapshot() const {
     for (const auto& [id, identity] : state_->knownIdentities) p.candidateIdentities.push_back(identity);
     p.supersessionHistory = state_->supersessionHistory;
     p.cancelledRequests = state_->cancelledRequests;
+    p.fencedWorkers = state_->fencedWorkers;
+    p.fencedSources = state_->fencedSources;
     return p;
 }
 
@@ -648,19 +751,19 @@ void Scheduler::restore(Persisted p) {
         const auto it = lp.find(plan.requestId);
         if (it == lp.end() || it->second.value() < pid.value()) lp[plan.requestId] = pid;
     }
-    state_->epoch = p.epoch;
-    state_->authority = p.authority;
-    state_->nextPlanId = p.nextPlanId;
-    state_->nextSubmitOrdinal = p.nextSubmitOrdinal;
-    state_->nextEventOrdinal = p.nextEventOrdinal;
-    state_->ingestWatermark = p.ingestWatermark;
+    state_->epoch = std::max(state_->epoch, p.epoch);
+    state_->authority = std::max(state_->authority, p.authority);
+    state_->nextPlanId = std::max(state_->nextPlanId, p.nextPlanId);
+    state_->nextSubmitOrdinal = std::max(state_->nextSubmitOrdinal, p.nextSubmitOrdinal);
+    state_->nextEventOrdinal = std::max(state_->nextEventOrdinal, p.nextEventOrdinal);
+    state_->ingestWatermark = std::max(state_->ingestWatermark, p.ingestWatermark);
     state_->supersessionHistory = std::move(p.supersessionHistory);
-    state_->cancelledRequests = std::move(p.cancelledRequests);
+    state_->cancelledRequests.merge(p.cancelledRequests);
     state_->candidates.clear();      // dynamic evidence is never restored as current.
     state_->knownIdentities.clear(); // the identities recovered plans refer to are kept.
     for (const auto& identity : p.candidateIdentities) state_->knownIdentities[identity.candidateId] = identity;
-    state_->fencedWorkers.clear();
-    state_->fencedSources.clear();
+    state_->fencedWorkers.merge(p.fencedWorkers);
+    state_->fencedSources.merge(p.fencedSources);
     // Conservative recovery: any non-terminal plan must be revalidated.
     for (auto& [id, plan] : state_->plans) {
         if (!is_terminal(plan.state)) force_state(plan, PlacementLifecycleState::REVALIDATION_REQUIRED, state_->nextEventOrdinal++);

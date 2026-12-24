@@ -26,11 +26,18 @@ if(MSVC)
   add_compile_options(/permissive-)
   if(FABRIC_ENABLE_ASAN)
     add_compile_options(/fsanitize=address /Zi)
-    add_link_options(/fsanitize=address /DEBUG)
+    add_link_options(/DEBUG /INCREMENTAL:NO)
   endif()
 else()
   add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+  if(FABRIC_ENABLE_ASAN)
+    add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address)
+  endif()
 endif()
+
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------------------
 # FabricScheduler library
@@ -65,6 +72,7 @@ target_include_directories(FabricScheduler PUBLIC
   $<INSTALL_INTERFACE:include>
 )
 target_compile_features(FabricScheduler PUBLIC cxx_std_20)
+target_link_libraries(FabricScheduler PUBLIC Threads::Threads)
 if(WIN32)
   target_link_libraries(FabricScheduler PRIVATE ws2_32)
 endif()
@@ -75,12 +83,15 @@ set_target_properties(FabricScheduler PROPERTIES
   EXPORT_NAME FabricScheduler
 )
 
-if(FABRIC_BUILD_CUDA)
+include(CTest)
+if(FABRIC_BUILD_CUDA AND FABRIC_ENABLE_ASAN)
+  # nvcc's host object cannot be instrumented and does not link with the rest.
+  message(STATUS "AddressSanitizer build: the CUDA proof binaries are not built")
+elseif(FABRIC_BUILD_CUDA)
   add_subdirectory(cuda)
 endif()
 
-include(CTest)
-if(BUILD_TESTING)
+if(FABRIC_BUILD_TESTS AND BUILD_TESTING)
   add_subdirectory(tests)
 endif()
 if(FABRIC_BUILD_EXAMPLES)

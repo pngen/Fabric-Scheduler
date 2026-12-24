@@ -5,6 +5,7 @@
 #include "fabric_scheduler/policy.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <set>
 
 namespace fabric {
 
@@ -28,7 +29,35 @@ EligibilityResult reject(EligibilityStatus status, std::string reason,
     return r;
 }
 
+bool serves(const DeviceBinding& b, const AcceleratorRequirement& accel) {
+    return b.capability == accel.capability && b.capabilityCurrent &&
+           (!accel.capabilityGeneration.is_valid() || b.capabilityGeneration == accel.capabilityGeneration);
+}
+
 }  // namespace
+
+std::vector<DeviceBinding> select_bindings(const DemandProfile& demand, const Candidate& candidate) {
+    const auto& accel = demand.accelerator;
+    const std::size_t wanted = accel.targetCount.value() > 0 ? accel.targetCount.value() : accel.minimumCount.value();
+    std::vector<bool> taken(candidate.bindings.size(), false);
+    std::set<NodeId> nodes;
+    std::size_t count = 0;
+    const int passes = demand.failureDomains.avoidColocation ? 1 : 2;
+    for (int pass = 0; pass < passes; ++pass) {
+        for (std::size_t i = 0; i < candidate.bindings.size() && count < wanted; ++i) {
+            const DeviceBinding& b = candidate.bindings[i];
+            if (taken[i] || !serves(b, accel)) continue;
+            if (pass == 0 && !nodes.insert(b.nodeId).second) continue;
+            taken[i] = true;
+            ++count;
+        }
+    }
+    std::vector<DeviceBinding> out;
+    out.reserve(count);
+    for (std::size_t i = 0; i < candidate.bindings.size(); ++i)
+        if (taken[i]) out.push_back(candidate.bindings[i]);
+    return out;
+}
 
 EligibilityResult HardFilter::evaluate(const SchedulingRequest& request,
                                        const Candidate& candidate,
@@ -45,8 +74,7 @@ EligibilityResult HardFilter::evaluate(const SchedulingRequest& request,
                       "candidate exposes no accelerator binding for a demanded compute workload",
                       RankFactorKind::AcceleratorFit, ResourceKind::Accelerator);
     }
-    if (accel.minimumCount.value() > 0 &&
-        candidate.capacity.provenance == Provenance::Unknown) {
+    if (candidate.capacity.provenance == Provenance::Unknown) {
         return reject(EligibilityStatus::INSUFFICIENT_EVIDENCE,
                       "candidate capacity evidence provenance is UNKNOWN",
                       RankFactorKind::ResourceHeadroom, ResourceKind::Accelerator);
@@ -61,7 +89,7 @@ EligibilityResult HardFilter::evaluate(const SchedulingRequest& request,
     if (accel.minimumCount.value() > 0) {
         std::uint64_t matching = 0;
         for (const auto& b : candidate.bindings) {
-            if (b.capability == accel.capability && b.capabilityCurrent) ++matching;
+            if (serves(b, accel)) ++matching;
         }
         if (matching == 0) {
             return reject(EligibilityStatus::REJECT_CAPABILITY,
@@ -123,7 +151,7 @@ EligibilityResult HardFilter::evaluate(const SchedulingRequest& request,
     }
 
     // --- network -----------------------------------------------------------
-    if (demand.network.requireNic) {
+    if (demand.network.requireNic || demand.network.bandwidth.value() > 0) {
         bool hasNic = false;
         for (const auto& b : candidate.bindings) {
             if (b.nicId.is_valid() && b.nicGeneration.is_valid()) { hasNic = true; break; }
@@ -183,9 +211,29 @@ EligibilityResult HardFilter::evaluate(const SchedulingRequest& request,
     }
 
     // --- failure domain ----------------------------------------------------
+    // A node is a failure domain; a device without a known node counts for none.
+    const std::vector<DeviceBinding> chosen = select_bindings(demand, candidate);
+    if (demand.failureDomains.avoidColocation && chosen.size() < accel.minimumCount.value()) {
+        return reject(EligibilityStatus::REJECT_FAILURE_DOMAIN,
+                      "candidate cannot place the minimum device count without colocation",
+                      RankFactorKind::FailureDomainDiversification, ResourceKind::Accelerator);
+    }
+    if (demand.failureDomains.minimumDistinctDomains.value() > 0) {
+        std::set<NodeId> domains;
+        for (const auto& b : chosen.empty() ? candidate.bindings : chosen)
+            if (b.nodeId.is_valid()) domains.insert(b.nodeId);
+        if (domains.size() < demand.failureDomains.minimumDistinctDomains.value()) {
+            return reject(EligibilityStatus::REJECT_FAILURE_DOMAIN,
+                          "candidate spans fewer failure domains than required",
+                          RankFactorKind::FailureDomainDiversification, ResourceKind::Accelerator);
+        }
+    }
     if (demand.failureDomains.avoidSingleRoot) {
         bool sharedRoot = candidate.locality.sharesPcieRoot;
         for (const auto& b : candidate.bindings) sharedRoot = sharedRoot || b.sharesPcieRoot;
+        std::set<std::string> roots;
+        for (const auto& b : chosen)
+            if (!b.pcieRoot.empty() && !roots.insert(b.pcieRoot).second) sharedRoot = true;
         if (sharedRoot) {
             return reject(EligibilityStatus::REJECT_FAILURE_DOMAIN,
                           "candidate devices share a constrained root",

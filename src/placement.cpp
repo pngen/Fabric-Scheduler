@@ -6,13 +6,6 @@ namespace fabric {
 
 namespace {
 
-bool is_terminal_state(PlacementLifecycleState s) {
-    return s == PlacementLifecycleState::SUPERSEDED ||
-           s == PlacementLifecycleState::CANCELLED ||
-           s == PlacementLifecycleState::FAILED ||
-           s == PlacementLifecycleState::RETIRED;
-}
-
 // Explicit transition table. Forward transitions are linear through the
 // pipeline; terminal absorbs and revalidation is reachable from every
 // non-terminal state. Anything not listed is illegal.

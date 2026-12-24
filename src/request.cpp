@@ -51,6 +51,12 @@ void DemandProfile::validate() const {
                           "aggregate VRAM is below per-device VRAM times minimum count");
     }
 
+    // --- strings -------------------------------------------------------------
+    for (const std::string* s : {&residency.modelPath, &residency.adapterPath, &residency.statePath}) {
+        if (s->size() > kMaxEvidenceText)
+            throw FabricError(ErrorCode::InvalidDemand, "a residency path exceeds the supported length");
+    }
+
     // --- duration ----------------------------------------------------------
     if (expectedExecutionDuration.nanoseconds() > kMaxHorizon.nanoseconds()) {
         throw FabricError(ErrorCode::ImpossibleDuration,

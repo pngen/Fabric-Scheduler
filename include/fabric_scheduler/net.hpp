@@ -3,6 +3,7 @@
 // and workers. Frames are delivered via FrameCodec; send_all handles partial
 // writes, recv_frame handles partial reads and bounded payloads.
 #include "fabric_scheduler/protocol.hpp"
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <string>
@@ -40,6 +41,9 @@ public:
                     std::uint8_t flags = 0);
     // Blocking receive of one validated frame (handles partial reads).
     std::pair<MessageType, std::vector<std::byte>> recv_frame();
+    // Ends the transfers of this channel, also one that another thread waits in.
+    // Repeat it until that thread is done: it may just be about to wait.
+    void interrupt() const;
     // Raw send/recv (for control messages), handling partial I/O.
     void send_all(const std::byte* data, std::size_t n);
     bool recv_exact(std::byte* data, std::size_t n);
@@ -59,9 +63,11 @@ public:
     // Bind + listen on the given port (0 = auto-assign). Returns the bound port.
     std::uint16_t listen(std::uint16_t port);
     std::optional<TcpChannel> accept();
+    // Stops listening; an accept() that another thread waits in returns nothing.
+    void close();
 
 private:
-    std::uintptr_t listener_{0};
+    std::atomic<std::uintptr_t> listener_{0};
 };
 
 }  // namespace fabric

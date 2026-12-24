@@ -33,10 +33,18 @@ add_executable(test_adversarial test_adversarial.cpp)
 target_link_libraries(test_adversarial PRIVATE FabricScheduler::FabricScheduler)
 add_test(NAME test_adversarial COMMAND test_adversarial)
 
-add_executable(multiprocess_proof_test multiprocess_proof_test.cpp)
-target_link_libraries(multiprocess_proof_test PRIVATE FabricScheduler::FabricScheduler)
-add_dependencies(multiprocess_proof_test coordinator_main worker_main)
-add_test(NAME multiprocess_proof_test COMMAND multiprocess_proof_test)
+# These run the real coordinator and worker programs.
+if(FABRIC_BUILD_TOOLS)
+  foreach(name multiprocess_proof_test test_contract)
+    add_executable(${name} ${name}.cpp)
+    target_link_libraries(${name} PRIVATE FabricScheduler::FabricScheduler)
+    target_compile_definitions(${name} PRIVATE
+      FABRIC_COORDINATOR_EXE="$<TARGET_FILE:coordinator_main>"
+      FABRIC_WORKER_EXE="$<TARGET_FILE:worker_main>")
+    add_dependencies(${name} coordinator_main worker_main)
+    add_test(NAME ${name} COMMAND ${name})
+  endforeach()
+endif()
 add_executable(test_closed_races test_closed_races.cpp)
 target_link_libraries(test_closed_races PRIVATE FabricScheduler::FabricScheduler)
 add_test(NAME test_closed_races COMMAND test_closed_races)

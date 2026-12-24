@@ -1,13 +1,15 @@
 # CUDA proof binaries. Built only when FABRIC_BUILD_CUDA=ON and nvcc is present.
 # The .cu is compiled with nvcc via a custom command (NMake/VS CUDA toolset is
 # not registered for the BuildTools install), then linked into the host target.
-if(NOT CUDAToolkit_ROOT)
-  set(CUDAToolkit_ROOT "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9" CACHE PATH "CUDA toolkit root" FORCE)
+set(_fabric_cuda_default "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9")
+if(NOT CUDAToolkit_ROOT AND EXISTS "${_fabric_cuda_default}")
+  set(CUDAToolkit_ROOT "${_fabric_cuda_default}" CACHE PATH "CUDA toolkit root" FORCE)
 endif()
-find_package(CUDAToolkit REQUIRED)
+find_package(CUDAToolkit QUIET)
 
-if(NOT CUDAToolkit_NVCC_EXECUTABLE)
-  message(FATAL_ERROR "nvcc not found; cannot build CUDA proof binaries")
+if(NOT CUDAToolkit_FOUND OR NOT CUDAToolkit_NVCC_EXECUTABLE)
+  message(STATUS "No CUDA toolkit: the CUDA proof binaries are not built")
+  return()
 endif()
 
 # The object is built per configuration with the C runtime of that
@@ -39,10 +41,11 @@ if(MSVC)
   target_compile_options(cuda_proof PRIVATE /W4)
 endif()
 add_test(NAME cuda_proof COMMAND cuda_proof)
+set_tests_properties(cuda_proof PROPERTIES RESOURCE_LOCK gpu)
 
 add_executable(cuda_worker src/cuda_worker_main.cpp)
 target_link_libraries(cuda_worker PRIVATE FabricScheduler::FabricScheduler fabric_cuda_object CUDA::cudart)
-target_include_directories(cuda_worker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(cuda_worker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/tools")
 if(MSVC)
   target_compile_options(cuda_worker PRIVATE /W4)
 endif()
@@ -50,10 +53,14 @@ endif()
 # Integrated real CUDA worker-death scheduling proof driver. Host-only (it spawns
 # the coordinator and CUDA worker OS processes), so it links the library but not
 # the CUDA runtime directly.
-add_executable(cuda_worker_death_proof src/cuda_worker_death_proof.cpp)
-target_link_libraries(cuda_worker_death_proof PRIVATE FabricScheduler::FabricScheduler)
-add_dependencies(cuda_worker_death_proof cuda_worker)
-if(MSVC)
-  target_compile_options(cuda_worker_death_proof PRIVATE /W4)
+if(FABRIC_BUILD_TOOLS)
+  add_executable(cuda_worker_death_proof src/cuda_worker_death_proof.cpp)
+  target_link_libraries(cuda_worker_death_proof PRIVATE FabricScheduler::FabricScheduler)
+  target_include_directories(cuda_worker_death_proof PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_compile_definitions(cuda_worker_death_proof PRIVATE
+    FABRIC_COORDINATOR_EXE="$<TARGET_FILE:coordinator_main>"
+    FABRIC_CUDA_WORKER_EXE="$<TARGET_FILE:cuda_worker>")
+  add_dependencies(cuda_worker_death_proof coordinator_main cuda_worker)
+  add_test(NAME cuda_worker_death_proof COMMAND cuda_worker_death_proof)
+  set_tests_properties(cuda_worker_death_proof PROPERTIES RESOURCE_LOCK gpu)
 endif()
-add_test(NAME cuda_worker_death_proof COMMAND cuda_worker_death_proof)

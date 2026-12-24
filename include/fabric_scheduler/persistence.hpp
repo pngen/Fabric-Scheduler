@@ -15,7 +15,9 @@
 namespace fabric {
 
 inline constexpr std::uint32_t kPersistenceMagic      = 0x4642u;  // "FB" (Fabric)
-inline constexpr std::uint32_t kPersistenceFormatVersion = 1;
+// Version 2 adds the required topology generation of a request and the fenced
+// worker and source boots. Version 1 is still read.
+inline constexpr std::uint32_t kPersistenceFormatVersion = 2;
 inline constexpr std::uint8_t  kPersistenceFlags      = 0x00;
 
 // Recoverable identity of a known candidate. Live evidence is not carried.
@@ -42,10 +44,12 @@ struct Persisted {
     std::vector<CandidateIdentity> candidateIdentities;
     std::vector<std::string> supersessionHistory;
     std::unordered_set<SchedulingRequestId> cancelledRequests;
+    std::unordered_set<WorkerBootId> fencedWorkers;
+    std::unordered_set<SourceBootId> fencedSources;
 };
 
-// Save in the deterministic versioned format. Throws FabricError(Corruption)
-// on a malformed snapshot. Writes nothing on failure.
+// Save in the current deterministic format. Throws FabricError(Corruption) on a
+// snapshot that persist_load would refuse. Writes nothing on failure.
 void persist_save(const Persisted& state, std::ostream& out);
 
 // Load and validate. Rejects: bad magic, unsupported version, truncation,

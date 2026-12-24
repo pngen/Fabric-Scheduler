@@ -3,11 +3,16 @@
 #include "fabric_scheduler/core/types.hpp"
 #include "fabric_scheduler/core/units.hpp"
 #include "fabric_scheduler/core/error.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace fabric {
+
+// Longest text a request, a candidate or a recorded reason may carry. It keeps
+// every record within what the persisted format accepts when it is loaded.
+inline constexpr std::size_t kMaxEvidenceText = 64u * 1024u;
 
 // ---------------------------------------------------------------------------
 // Capability class of an accelerator. The scheduler gates candidates by the

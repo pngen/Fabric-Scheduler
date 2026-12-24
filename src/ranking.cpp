@@ -20,9 +20,18 @@ double clamp01(double v) {
     return v;
 }
 
+// What the workload does not need costs nothing, whatever the candidate has.
 double ratio_or_one(std::uint64_t need, std::uint64_t avail) {
+    if (need == 0) return 0.0;
     if (avail == 0) return 1.0;
     return clamp01(static_cast<double>(need) / static_cast<double>(avail));
+}
+
+// Factors that say the same about every candidate: they carry no evidence that
+// could be stronger or weaker for one of them.
+bool is_uniform(RankFactorKind kind) {
+    return kind == RankFactorKind::EnergyPower || kind == RankFactorKind::FragmentationImpact ||
+           kind == RankFactorKind::ExternalPriority || kind == RankFactorKind::PolicyPreference;
 }
 
 double distance_norm(std::uint32_t d, double divisor) {
@@ -185,9 +194,11 @@ Cost Ranker::compute_factor(RankFactorKind kind, const SchedulingRequest& reques
             break;
         }
         case RankFactorKind::FailureDomainDiversification: {
-            v = 0.0;
-            outProv = Provenance::Synthetic;
-            outDesc = "per-candidate failure-domain cost (plan-level)";
+            bool shared = loc.sharesPcieRoot;
+            for (const auto& b : c.bindings) shared = shared || b.sharesPcieRoot;
+            v = shared ? 1.0 : 0.0;
+            outProv = loc.provenance;
+            outDesc = "devices share a constrained root";
             break;
         }
         case RankFactorKind::HealthMargin: {
@@ -256,7 +267,9 @@ RankedCandidate Ranker::evaluate(const SchedulingRequest& request,
     for (const auto kind : kRankFactorOrder) {
         Provenance prov = Provenance::Unknown;
         std::string desc;
-        const double weight = options.weights.get(kind);
+        // Failure-domain diversification ranks only when it is preferred.
+        const double weight = kind == RankFactorKind::FailureDomainDiversification && !options.preferFaultDiversity
+                                  ? 0.0 : options.weights.get(kind);
         Cost value = compute_factor(kind, request, candidate, prov, desc);
         // UNKNOWN evidence is never a known favorable value: the factor ranks
         // as its worst case.
@@ -270,10 +283,10 @@ RankedCandidate Ranker::evaluate(const SchedulingRequest& request,
         out.factors.push_back(f);
 
         total += weight * value.value();
-        if (prov == Provenance::Unknown) ++unknown;
-
-        const std::uint8_t strength = provenance_strength(prov);
-        if (strength < minStrength) minStrength = strength;
+        if (!is_uniform(kind)) {
+            if (prov == Provenance::Unknown) ++unknown;
+            minStrength = std::min(minStrength, provenance_strength(prov));
+        }
 
         const double cv = value.value();
         if (kind == RankFactorKind::CheckpointMovementCost) moveCost += cv;

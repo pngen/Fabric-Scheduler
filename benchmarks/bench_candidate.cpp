@@ -22,8 +22,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -340,8 +342,14 @@ void run_scenario(std::size_t n, bool heavy, ByteCount gateVram, bool runConcurr
 
 int main(int argc, char** argv) {
     long long scale = 1000;
-    if (argc > 1) scale = std::stoll(argv[1]);
-    if (scale <= 0) scale = 1000;
+    if (argc > 1) {
+        const char* const end = argv[1] + std::strlen(argv[1]);
+        const auto [stop, error] = std::from_chars(argv[1], end, scale);
+        if (argc > 2 || error != std::errc() || stop != end || scale <= 0) {
+            std::cerr << "usage: bench_candidate [candidates]\n";
+            return 2;
+        }
+    }
     const std::size_t n = static_cast<std::size_t>(scale);
 
     std::cout << "Fabric Scheduler benchmark\n";
@@ -443,5 +451,10 @@ int main(int argc, char** argv) {
     sumRow("heavy", heavy);
     sumRow("over-demand", over);
 
+    // Passes that place nothing are not a measurement of scheduling.
+    if (!dense.producedPlan || dense.eligible != n || !heavy.producedPlan) {
+        std::cout << "benchmark FAILED: a scenario did not place its workload\n";
+        return 1;
+    }
     return 0;
 }
